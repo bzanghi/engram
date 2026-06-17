@@ -1,191 +1,299 @@
 # Engram
 
-A lightweight semantic memory system built on [Qdrant](https://qdrant.tech/) and [Ollama](https://ollama.com/). Designed for AI assistants and agents that need persistent, high-quality long-term memory.
+Engram is a lightweight semantic memory system for AI agents. It stores memories as Qdrant vectors, exposes a small Python API and MCP server, and supports higher-level memory patterns like synthesis records, procedural memory, anti-pattern warnings, and multi-agent blackboard tasks.
 
-Engram stores memories as vector embeddings, automatically maintains quality over time, and surfaces relevant context on demand.
+The current architecture is intentionally simple and local-first:
+
+- **Qdrant** stores vectors and payload metadata.
+- **Ollama** generates embeddings by default using `nomic-embed-text`.
+- **MCP** exposes Engram tools to agent runtimes over stdio.
+- **Soft deletion** marks memories as `forgotten: true`; searches exclude them without destroying the underlying record.
+- **Consolidation is semantic, not automatic decay**: old records do not fade by age today. Agents can write newer `synthesis` records that summarize current understanding while preserving episodic evidence underneath.
 
 ---
 
 ## What it does
 
-**Four-layer memory maintenance system:**
+### Core memory
 
-| Layer | Script | Runs | Purpose |
-|-------|--------|------|---------|
-| Quality Gate | `quality_gate.py` | Every 2h | Removes low-quality, redundant, or time-sensitive memories |
-| TTL Decay | (built into quality gate) | Every 2h | Expires entries with time-relative language ("tomorrow", "currently") |
-| Consolidation | `consolidate.py` | Every 4h | Merges near-duplicate memories via vector similarity |
-| Arc Detection | (built into consolidation) | Every 4h | Preserves discovery→resolution arcs when merging |
+- `engram_remember` stores a memory with source, importance, timestamp, lifecycle, provenance, and optional structured metadata.
+- `engram_search` performs vector similarity search over non-forgotten records.
+- `engram_get_context` searches several topics and returns deduplicated context.
+- `engram_forget` soft-deletes a memory by setting `forgotten: true`.
 
-**Supporting tools:**
+### Synthesis memory
 
-- `analyze_metrics.py` — Daily stats report on memory health, sources, and patterns
-- `bulk_import.py` — Seed Qdrant from existing markdown/text files
-- `deduplicate.py` — One-shot deduplication pass
+Engram distinguishes raw/episodic records from synthesized understanding:
+
+- `lifecycle: "memory"` — an individual fact, event, observation, or conversation-derived episode.
+- `lifecycle: "synthesis"` — current accumulated understanding of a topic.
+- `related_to`, `covers_memory_ids`, and `supersedes` connect synthesis records back to their evidence.
+- `engram_synthesize(topic)` retrieves synthesis records first, then supporting episodic records with structured fields like positions, decisions, and open questions.
+
+This gives agents the evidence trail without forcing every future query to reason from raw snippets.
+
+### Procedural memory
+
+Engram can store reusable procedures and warnings:
+
+- `lifecycle: "procedure"` records repeatable workflows with steps, common failures, success criteria, reliability, and use count.
+- `lifecycle: "antipattern"` records known failure patterns to check before starting similar work.
+- `promem_retrieve(task)` fetches relevant procedures and increments `use_count`.
+- `promem_check(task)` fetches relevant anti-pattern warnings.
+
+### Multi-agent blackboard
+
+Engram also supports claimable task records for small multi-agent systems:
+
+- `lifecycle: "task"`
+- `engram_create_task` creates pending work.
+- `engram_list_tasks` lists tasks by status and required role.
+- `engram_claim_task` claims pending work.
+- `engram_complete_task` and `engram_fail_task` close work.
+
+The task implementation uses Qdrant payload patches with a re-read verification step. This is adequate for low-contention personal/agent deployments, but it is not a true database transaction. High-contention deployments should move task claims to a transactional store or use Qdrant filtered updates with strict preconditions.
 
 ---
 
 ## Architecture
 
-```
-Your agent/app
-     │
-     ▼
-Qdrant (vector DB)          ← stores all memories as embeddings
-     │
-     ├── quality_gate.py    ← removes garbage (pattern + LLM scoring)
-     ├── consolidate.py     ← merges near-duplicates, preserves arcs
-     └── analyze_metrics.py ← health reports
-          │
-          ├── Ollama (nomic-embed-text)    ← local embeddings
-          └── LLM scorer (optional)        ← Taalas/OpenAI-compatible
+```text
+Agent runtime / MCP client
+        │
+        ▼
+engram_api.main          MCP stdio server
+        │
+        ▼
+engram_api.memory        memory, synthesis, ProMem, task helpers
+        │
+        ├── engram_api.embeddings  → Ollama /v1/embeddings
+        └── engram_api.qdrant      → Qdrant REST API
+                 │
+                 ▼
+              Qdrant
 ```
 
-**Key design choices:**
-- No qdrant-client SDK — uses Qdrant's REST API directly via `urllib`/`requests`
-- Local embeddings via Ollama `nomic-embed-text` (no API key needed for core functionality)
-- LLM scoring for the quality gate is optional — falls back to pattern matching only
-- Soft-delete: memories are flagged `forgotten: true`, never hard-deleted
+Design choices:
+
+- Uses Qdrant REST directly; no `qdrant-client` SDK required.
+- Embeddings are local by default through Ollama.
+- Configuration is environment-variable based for safe public distribution.
+- Secrets are not committed; inject them through your runtime if you put Qdrant behind authentication or a private network.
+- Memory quality is maintained through explicit writes, synthesis, and soft deletion — not hidden automatic deletion.
 
 ---
 
 ## Requirements
 
-- Python 3.9+
-- [Qdrant](https://qdrant.tech/) running locally (Docker recommended)
-- [Ollama](https://ollama.com/) with `nomic-embed-text` pulled
-- Optional: an OpenAI-compatible LLM API for quality scoring (Taalas, Ollama, etc.)
+- Python 3.11+ recommended
+- Qdrant running locally or reachable over the network
+- Ollama with `nomic-embed-text` pulled
+- Optional: an MCP-compatible agent runtime
 
 ```bash
+python3 -m venv .venv
+. .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+Start local dependencies:
+
 ```bash
 # Start Qdrant
-docker run -p 6333:6333 qdrant/qdrant
+mkdir -p .qdrant_storage
+docker run --rm -p 6333:6333 -v "$PWD/.qdrant_storage:/qdrant/storage" qdrant/qdrant
 
 # Pull embedding model
 ollama pull nomic-embed-text
 ```
 
----
-
-## Setup
-
-1. **Create your Qdrant collection**
+Create the collection:
 
 ```bash
 curl -X PUT http://localhost:6333/collections/engram \
   -H 'Content-Type: application/json' \
-  -d '{
-    "vectors": {
-      "size": 768,
-      "distance": "Cosine"
-    }
-  }'
-```
-
-2. **Configure via environment variables**
-
-```bash
-cp .env.example .env
-# Edit .env with your settings
-source .env
-```
-
-3. **Seed from existing files (optional)**
-
-```bash
-python3 bulk_import.py --dir /path/to/your/memory/files
-```
-
-4. **Run maintenance scripts manually**
-
-```bash
-python3 quality_gate.py --lookback 100
-python3 consolidate.py --lookback 100
-python3 analyze_metrics.py
-```
-
-5. **Schedule via cron**
-
-```cron
-# Quality gate every 2 hours
-0 */2 * * * cd /path/to/engram && python3 quality_gate.py --lookback 52
-
-# Consolidation every 4 hours
-0 */4 * * * cd /path/to/engram && python3 consolidate.py --lookback 100
-
-# Daily metrics at 4am
-15 4 * * * cd /path/to/engram && python3 analyze_metrics.py
+  -d '{"vectors":{"size":768,"distance":"Cosine"}}'
 ```
 
 ---
 
 ## Configuration
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `QDRANT_URL` | `http://localhost:6333` | Qdrant instance URL |
-| `QDRANT_COLLECTION` | `engram` | Collection name |
-| `OLLAMA_URL` | `http://localhost:11434` | Ollama instance URL |
-| `EMBED_MODEL` | `nomic-embed-text:latest` | Embedding model |
-| `LLM_SCORER_URL` | *(optional)* | OpenAI-compatible LLM for quality scoring |
-| `LLM_API_KEY` | *(optional)* | API key for LLM scorer |
-| `ENGRAM_LOG_DIR` | `~/.engram/logs` | Where to write decision logs |
-| `ENGRAM_WORKSPACE` | `~/.engram` | Workspace for metrics/analysis |
+Copy the sample file and edit if needed:
+
+```bash
+cp .env.example .env
+. .env
+```
+
+Variables:
+
+- `QDRANT_URL` — default `http://localhost:6333`
+- `QDRANT_COLLECTION` — default `engram`
+- `OLLAMA_URL` — default `http://localhost:11434`
+- `EMBED_MODEL` — default `nomic-embed-text:latest`
+- `ENGRAM_DISABLED` — set to any non-empty, non-zero value to disable callers that honor this flag
+
+If your Qdrant instance requires authentication, inject secrets through your deployment runtime and extend `engram_api.qdrant.QdrantClient` headers accordingly. Do not commit real API keys or private hostnames.
+
+---
+
+## Using the Python API
+
+```python
+from engram_api import memory
+
+memory.remember(
+    text="User prefers concise technical summaries with explicit caveats.",
+    source="agent",
+    importance=0.8,
+    metadata={
+        "topics": ["user-preferences"],
+        "author_agent": "assistant-a",
+        "role": "curator",
+        "confidence": 0.9,
+    },
+)
+
+print(memory.search("communication preferences", limit=3))
+print(memory.synthesize("user-preferences"))
+```
+
+---
+
+## Running the MCP server
+
+```bash
+python -m engram_api.main
+```
+
+Example MCP configuration shape:
+
+```json
+{
+  "mcpServers": {
+    "engram-api": {
+      "command": "python",
+      "args": ["-m", "engram_api.main"],
+      "env": {
+        "QDRANT_URL": "http://localhost:6333",
+        "QDRANT_COLLECTION": "engram",
+        "OLLAMA_URL": "http://localhost:11434",
+        "EMBED_MODEL": "nomic-embed-text:latest"
+      }
+    }
+  }
+}
+```
 
 ---
 
 ## Memory schema
 
-Each memory in Qdrant has these payload fields:
+Common payload fields:
 
 ```json
 {
-  "text": "The actual memory text",
-  "source": "auto_capture | manual | bulk_import | omi_pendant",
-  "timestamp": "2026-02-25T22:00:00Z",
-  "importance": 0.8,
-  "confidence": 0.9,
+  "text": "The memory content or synthesized understanding",
+  "source": "agent | scheduled_task | consolidation | bulk_import | sensor | manual",
+  "importance": 0.7,
+  "timestamp": "2026-04-12T23:00:00+00:00",
   "forgotten": false,
-  "lifecycle": "memory | history | scratchpad"
+  "lifecycle": "memory | synthesis | procedure | antipattern | task",
+  "topics": ["topic-a"],
+  "related_to": ["memory-id"],
+  "covers_memory_ids": ["memory-id"],
+  "supersedes": "prior-synthesis-id",
+  "core_claim": "Short statement of the central claim",
+  "positions": [{"person": "stakeholder", "stance": "position or concern"}],
+  "decisions": ["decision made"],
+  "open_questions": ["question still unresolved"],
+  "author_agent": "agent-id",
+  "role": "researcher | builder | curator",
+  "confidence": 0.9
 }
 ```
 
-Optional enrichment fields added by the consolidator:
+Task-only fields:
+
 ```json
 {
-  "discovery_context": "Original discovery text (when arc detected)",
-  "consolidated_from": ["uuid1", "uuid2"]
+  "task_status": "pending | claimed | in_progress | done | failed",
+  "task_role_required": "builder",
+  "task_claimed_by": "agent-id",
+  "task_claimed_at": "2026-04-12T23:00:00+00:00",
+  "task_completed_at": null,
+  "task_result_id": "memory-id",
+  "task_priority": 5,
+  "task_failure_reason": "optional reason when failed"
+}
+```
+
+Procedure fields:
+
+```json
+{
+  "title": "Procedure title",
+  "steps": [
+    {
+      "intent": "What this step accomplishes",
+      "approach": "How to do it",
+      "common_failures": ["Known pitfall"]
+    }
+  ],
+  "success_criteria": "How to know it worked",
+  "failure_modes": ["Known failure mode"],
+  "reliability_score": 0.85,
+  "use_count": 3
 }
 ```
 
 ---
 
-## Quality gate logic
+## Search and decay semantics
 
-The quality gate runs two passes:
+Engram currently ranks search results by Qdrant vector similarity, while filtering out `forgotten: true` records. The stored `importance`, `confidence`, `timestamp`, and `use_count` fields are available for future ranking policies, but the default search path does not apply a time-decay curve.
 
-**Pass 1 — Hard reject patterns (fast, no LLM)**
-Memories are immediately soft-deleted if they match patterns like:
-- Pure system output (`Command exited with code...`)
-- Raw log lines
-- Single-word or near-empty entries
-- Connectivity status (`WhatsApp reconnected`, `ping OK`)
+Implications:
 
-**Pass 2 — LLM scoring (optional)**
-Borderline entries are scored 1–10 by an LLM. Score < 5 → soft-delete.
+- A ten-month-old record can still rank highly if it is semantically close.
+- `importance` is metadata today, not an automatic retrieval boost.
+- Durable updates should be written as newer `synthesis` records rather than relying on old episodic records to disappear.
+- Explicit forgetting is done through soft deletion.
 
-**Protected class** — entries encoding behavioral/relational patterns (who someone is, how they work, recurring preferences) are never deleted regardless of score.
+A future ranking layer could combine vector score, importance, confidence, recency, and use reinforcement, but this repository keeps retrieval transparent and predictable.
 
 ---
 
-## Arc detection
+## Tests
 
-When consolidating near-duplicates, if the older entry contains "process language" (blocked, trying, investigating) and the newer entry contains "resolution language" (fixed, confirmed, working), Engram detects this as a discovery→resolution arc and preserves the discovery context in the winner's payload instead of discarding it.
+```bash
+python -m pytest tests -q
+```
 
-The moment of not-knowing-yet has value.
+Current test coverage includes:
+
+- memory payload construction and metadata merging
+- synthesis retrieval ordering and related-memory traversal
+- procedural memory retrieval/use count updates
+- anti-pattern retrieval
+- blackboard task lifecycle helpers
+- Qdrant REST request construction
+- embedding request behavior
+
+---
+
+## Legacy maintenance scripts
+
+The original repository scripts remain available:
+
+- `bulk_import.py` — seed Qdrant from markdown/text files
+- `deduplicate.py` — one-shot deduplication pass
+- `consolidate.py` — merge near-duplicate records
+- `quality_gate.py` — identify low-quality records for soft deletion
+- `analyze_metrics.py` — memory health reporting
+
+These scripts predate the MCP package and may be useful for batch maintenance or migration workflows. Prefer `engram_api` for new integrations.
 
 ---
 

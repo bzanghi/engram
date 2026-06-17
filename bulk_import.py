@@ -118,7 +118,7 @@ def is_code_only(text: str) -> bool:
             code = inner[1].rsplit("```", 1)[0]
             lines = [l.strip() for l in code.split("\n") if l.strip()]
             command_patterns = [
-                r'^(python3?|pip|npm|curl|cd|source|export|adb|sonos|openhue|ollama|gcalcli|openclaw)\s',
+                r'^(python3?|pip|npm|curl|cd|source|export|adb|ollama)\s',
                 r'^\$\s',
                 r'^#\s',  # comments
             ]
@@ -259,7 +259,7 @@ def filter_tools_md(text: str) -> str:
                 break
 
         # Also check for actual key patterns
-        if re.search(r'8f0ed8c3|sk-|ghp_|xoxb-', section):
+        if re.search(r'sk-|ghp_|xoxb-', section):
             skip = True
 
         if not skip:

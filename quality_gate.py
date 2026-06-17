@@ -65,7 +65,7 @@ HARD_REJECT_PATTERNS = [
     # Pure "X reconnected/disconnected" status
     r"^\w[\w\s]+ (reconnected|disconnected|restarted|reloaded) at \d",
     # Self-referential assistant meta — ONLY when there's an explicit assistant subject
-    r"^(i|claudia|the assistant|assistant) (saved|stored|noted|recorded|will remember|remembered)",
+    r"^(i|the assistant|assistant|agent) (saved|stored|noted|recorded|will remember|remembered)",
     r"reminded (to|me) ",
 ]
 COMPILED_HARD_REJECT = [re.compile(p, re.IGNORECASE) for p in HARD_REJECT_PATTERNS]
@@ -115,13 +115,13 @@ COMPILED_TTL_RULES = [(re.compile(p, re.IGNORECASE), max_age_h) for p, max_age_h
 # even though it would score lower on any specificity heuristic.
 # These get a hard floor in LLM scoring — never deleted by the quality gate.
 BEHAVIORAL_PROTECT_PATTERNS = [
-    r"\b(user|ben).{0,40}(when|tends to|usually|often|prefers|likes|dislikes|feels|reaches out)",
-    r"\b(user|ben).{0,40}(contacts|messages|asks) (me|claudia).{0,30}(when|after|during|before)",
-    r"\b(ben|user) (is|was|feels|felt|gets|got).{0,30}(stressed|frustrated|stuck|proud|excited|worried|anxious|happy)",
-    r"(relationship|dynamic|pattern) (between|with) (ben|user|claudia)",
-    r"\b(user|ben).{0,20}(trust|trusts|trusted).{0,20}(me|claudia|this)",
-    r"(ali|wes|maeve|freya).{0,40}(prefers|likes|loves|hates|needs|tends to)",
-    r"\bpersonality\b.{0,30}(ben|user|ali|wes|maeve|freya)",
+    r"\b(user|person).{0,40}(when|tends to|usually|often|prefers|likes|dislikes|feels|reaches out)",
+    r"\b(user|person).{0,40}(contacts|messages|asks) (me|assistant|agent).{0,30}(when|after|during|before)",
+    r"\b(user|person) (is|was|feels|felt|gets|got).{0,30}(stressed|frustrated|stuck|proud|excited|worried|anxious|happy)",
+    r"(relationship|dynamic|pattern) (between|with) (user|person|assistant|agent)",
+    r"\b(user|person).{0,20}(trust|trusts|trusted).{0,20}(me|assistant|agent|this)",
+    r"\b(family|child|spouse|partner|coworker|friend).{0,40}(prefers|likes|loves|hates|needs|tends to)",
+    r"\bpersonality\b.{0,30}(user|person|family|child|spouse|partner|coworker|friend)",
 ]
 COMPILED_BEHAVIORAL = [re.compile(p, re.IGNORECASE) for p in BEHAVIORAL_PROTECT_PATTERNS]
 
